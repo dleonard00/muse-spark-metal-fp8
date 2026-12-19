@@ -976,22 +976,128 @@ pub fn buildDFlash2TreeAdaptive(
     tiger.assertAlways(merged_topks.len >= K, "buildDFlash2TreeAdaptive merged_topks.len < K");
     tiger.assertAlways(sel_hidden_out.len >= K * spec.DFLASH2_SELECTOR_RANK, "buildDFlash2TreeAdaptive sel_hidden_out too small");
 
-    if (temperature <= 0.0 or K == 0) {
-        return buildDFlash2TreeWithBudget(
-            anchor_tok,
-            K,
-            merged_topks,
-            sel_hidden_out,
-            pred_cb,
-            succ_cb,
-            temperature,
-            enable_branches,
-            DEFAULT_BRANCH_PROB_THRESH,
-            max_nodes,
-            max_children,
-            false,
-            rng,
-        );
+    if (K == 0) {
+        var t0 = DraftTree.initRoot(anchor_tok);
+        t0.validate();
+        return t0;
+    }
+
+    // Move 37 R2: Dominance-Guaranteed Multi-Branch Greedy Tree (T <= 0.0)!
+    // Always commits the FULL greedy primary spine (K=7, nodes 0..7 = 8 nodes) FIRST so accepted
+    // tokens >= linear K=7 on EVERY single cycle. Uses spare slots [8..max_nodes-1] ONLY for
+    // high-probability runner-up branches at early spine slots (0..2) where softmax runner_prob >= 0.20,
+    // staying lean at N=8 on confident code/math and expanding to N=9..12 ONLY on ambiguous tokens!
+    if (temperature <= 0.0) {
+        var tree = DraftTree.initRoot(anchor_tok);
+        const spine_cap: usize = @min(K, max_nodes - 1);
+
+        const BranchCand = struct {
+            parent_node: u8 = 0,
+            slot: usize = 0,
+            runner_tok: u32 = 0,
+            exp_gain: f64 = 0.0,
+        };
+        var bcands: [4]BranchCand = @splat(.{});
+        var n_bcands: usize = 0;
+
+        var prev_node: u8 = 0;
+        var prev_tok: u32 = anchor_tok;
+        var spine_reach: f64 = 1.0;
+
+        for (0..spine_cap) |slot| {
+            const ev = evalSelectorSlot(
+                prev_tok,
+                slot,
+                &merged_topks[slot],
+                sel_hidden_out,
+                pred_cb,
+                succ_cb,
+                0.0,
+                rng,
+            );
+            var sum_e: f64 = 0.0;
+            for (0..ev.n_cands) |c| sum_e += @exp(ev.scores[c] - ev.best_score);
+            const p_top1: f64 = if (sum_e > 0.0 and std.math.isFinite(sum_e)) (1.0 / sum_e) else 1.0;
+
+            if (enable_branches and slot <= 2 and ev.n_cands >= 2 and n_bcands < bcands.len) {
+                var r_idx: usize = if (ev.best_idx == 0) 1 else 0;
+                var r_score: f64 = -std.math.inf(f64);
+                for (0..ev.n_cands) |c| {
+                    if (c == ev.best_idx) continue;
+                    if (ev.scores[c] > r_score or (ev.scores[c] == r_score and ev.q_dist.ids[c] < ev.q_dist.ids[r_idx])) {
+                        r_score = ev.scores[c];
+                        r_idx = c;
+                    }
+                }
+                const p_run: f64 = if (sum_e > 0.0 and std.math.isFinite(sum_e)) (@exp(r_score - ev.best_score) / sum_e) else 0.0;
+                const gain = spine_reach * p_run;
+                if (p_run >= 0.20 and gain >= 0.16) {
+                    bcands[n_bcands] = .{
+                        .parent_node = prev_node,
+                        .slot = slot,
+                        .runner_tok = ev.q_dist.ids[r_idx],
+                        .exp_gain = gain,
+                    };
+                    n_bcands += 1;
+                }
+            }
+
+            var q_det = spec.CandidateDist{ .count = 1 };
+            q_det.ids[0] = ev.chosen_tok;
+            q_det.probs[0] = 1.0;
+            prev_node = tree.addChild(prev_node, ev.chosen_tok, @intCast(slot), q_det);
+            prev_tok = ev.chosen_tok;
+            spine_reach *= p_top1;
+        }
+
+        // Sort eligible branches by descending expected gain and attach up to max_nodes (<= 12)
+        var used: [4]bool = @splat(false);
+        while (tree.count < max_nodes) {
+            var best_bi: ?usize = null;
+            var best_g: f64 = -1.0;
+            for (0..n_bcands) |bi| {
+                if (used[bi]) continue;
+                if (bcands[bi].exp_gain > best_g) {
+                    best_g = bcands[bi].exp_gain;
+                    best_bi = bi;
+                }
+            }
+            const bi = best_bi orelse break;
+            used[bi] = true;
+            const bc = bcands[bi];
+            if (tree.child_count[bc.parent_node] >= max_children) continue;
+
+            var q_b = spec.CandidateDist{ .count = 1 };
+            q_b.ids[0] = bc.runner_tok;
+            q_b.probs[0] = 1.0;
+            const b_node = tree.addChild(bc.parent_node, bc.runner_tok, @intCast(bc.slot), q_b);
+
+            // Attach 1 greedy continuation under runner-up if confident & budget permits
+            if (tree.count < max_nodes and bc.slot + 1 < K) {
+                const cont = evalSelectorSlot(
+                    bc.runner_tok,
+                    bc.slot + 1,
+                    &merged_topks[bc.slot + 1],
+                    sel_hidden_out,
+                    pred_cb,
+                    succ_cb,
+                    0.0,
+                    rng,
+                );
+                var c_sum: f64 = 0.0;
+                for (0..cont.n_cands) |c| c_sum += @exp(cont.scores[c] - cont.best_score);
+                const c_p1: f64 = if (c_sum > 0.0 and std.math.isFinite(c_sum)) (1.0 / c_sum) else 1.0;
+                if (c_p1 >= 0.55 and bc.exp_gain * c_p1 >= 0.14) {
+                    var q_c = spec.CandidateDist{ .count = 1 };
+                    q_c.ids[0] = cont.chosen_tok;
+                    q_c.probs[0] = 1.0;
+                    _ = tree.addChild(b_node, cont.chosen_tok, @intCast(bc.slot + 1), q_c);
+                }
+            }
+        }
+
+        tree.validate();
+        return tree;
     }
 
     const FrontierSlot = struct {
@@ -1005,8 +1111,8 @@ pub fn buildDFlash2TreeAdaptive(
     };
 
     const GAMMA: f64 = 0.92;
-    const T_BASE_MS: f64 = 95.0; // FP8-g32 fixed draft (~9 ms) + dense/attn/base MoE overhead (~86 ms)
-    const T_PER_NODE_MS: f64 = 9.0; // FP8-g32 marginal MoE unique-expert cost per verified tree node
+    const T_BASE_MS: f64 = 88.0; // FP8-g32 fixed draft (~11 ms) + dense/attn/base MoE overhead (~77 ms)
+    const T_PER_NODE_MS: f64 = 10.5; // FP8-g32 marginal MoE unique-expert cost per verified tree node
     const MIN_ADAPTIVE_NODES: usize = 8; // Always keep full K=7 (N=8) spine; adaptively gate branches in [8..max_nodes]!
 
     var tree = DraftTree.initRoot(anchor_tok);
@@ -1046,7 +1152,7 @@ pub fn buildDFlash2TreeAdaptive(
             const cur_t = T_BASE_MS + T_PER_NODE_MS * @as(f64, @floatFromInt(tree.count));
             const cur_tps = cum_tok / cur_t;
             const marginal_tps = cand.exp_reach / T_PER_NODE_MS;
-            if (marginal_tps < cur_tps * 0.75) break;
+            if (marginal_tps < cur_tps * 0.95) break;
         }
 
         frontier[fi].active = false;

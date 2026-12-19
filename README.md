@@ -17,20 +17,25 @@ A dedicated, zero-Python **Zig + Apple Metal 4.1 (NAX) + 4-rail Thunderbolt 5 RD
 | Official NVFP4 (`--no-fp8-overlay`) | 0.010322 | 0.004063 | 0.012074 | 0.050855 | 96.88% (62/64) | 100.00% |
 | **`muse-spark-metal-fp8` (`FP8-g32-MSE`)** | **0.007469** | **0.001828** | **0.009048** | **0.018403** | **100.00% (64/64)** | **100.00%** |
 
-### Verified Performance (`--ctx 131072` BF16 KV, v3.0 Qualified)
+### Verified Performance (`--ctx 131072` BF16 KV, Move 37 Round 2 Qualified)
 
-| Benchmark (`T=0.6` HTTP / `T=0.0` Greedy) | Initial `fp8-baseline` | **v3.0 Final Qualified** | Speedup / Improvement |
+Paired live HTTP qualification on `:8091` across dual 512 GB M5 Ultra Mac Studios (`r2_bench.py`, identical 6-prompt `c1`, 4-domain `spec_4dom`, 4-stream `c4`, and 4K/16K/32K cold & warm prefill suite):
+
+| Benchmark (`T=0.0` Greedy / `T=0.6` Sampling) | `v3.0` (`baseline-r1`) | **Move 37 R2 Final Qualified** | Speedup / Improvement |
 |---|---:|---:|---|
-| **Greedy `DFlash2` (`T=0.0`, `--spec-verify`)** | 46.47 tok/s | **51.37 tok/s** *(128/128 bitwise exact)* | **+10.5%** (`79.5%` ceiling) |
-| **Live HTTP `c1` Decode (6-prompt median)** | 19.03 tok/s | **25.43 tok/s** *(peak **41.60**)* | **+33.6%** |
-| **Live HTTP `spec_4dom` Mean (`chat/code/math/rag`)** | 24.96 tok/s | **32.05–33.47 tok/s** *(code **42.84**)* | **+28.4% – +34.1%** |
-| **Live HTTP `c4` Concurrent Aggregate** | 36.21 tok/s | **46.99 tok/s** *(peak **49.39**)* | **+29.8% – +36.4%** |
-| **Live HTTP Cold Prefill (`4K`)** | 628.9 tok/s | **885.1 tok/s** *(peak **888.1**)* | **+40.7%** |
-| **Live HTTP Cold Prefill (`32K`)** | 654.5 tok/s | **902.9 tok/s** *(peak **905.6**)* | **+37.9%** |
-| **Short TTFT / Warm Prefix TTFT (96.3% hit)** | 609.7 / 764.6 ms | **435.5 ms / 534.7 ms** | **-28.6% / -30.1%** |
-| **Cold Startup (`--warmup-on-start`)** | 55.9 s | **46.8 s** | **-16.3%** |
-| **Peak Wired RAM / Mac** | 460.05 GiB | **460.0 GiB** (`0.03 GiB` swap) | Stable within 480 GiB GPU set |
-| **Long Context & E2E Modalities** | — | **128K BF16 & 256K FP8 Needles PASS, 15/15 E2E** | 104/104 unit + GPU tests PASS |
+| **Live HTTP Cold Prefill (`4K`, 2,946 tok)** | 821.2 tok/s *(3.59 s)* | **1,288.9 – 1,300.7 tok/s** *(2.27 – 2.29 s)* | **+57.0% – +58.4%** |
+| **Live HTTP Cold Prefill (`16K`, 11,355 tok)** | 891.2 tok/s *(12.74 s)* | **1,551.7 – 1,555.5 tok/s** *(7.30 – 7.32 s)* | **+74.1% – +74.5%** (`-5.44 s`) |
+| **Live HTTP Cold Prefill (`32K`, 22,423 tok)** | 893.6 tok/s *(25.09 s)* | **1,555.1 – 1,556.5 tok/s** *(14.41 s)* | **+74.0% – +74.2%** (`-10.69 s`) |
+| **CLI Direct Cold Prefill (`4K`, 4,096 tok)** | 958.4 tok/s | **1,458.8 tok/s** | **+52.2%** |
+| **Warm Prefix TTFT (`4K` / `16K` cached)** | 2,901.0 / 475.3 ms | **1,782.1 / 459.3 ms** | **-38.6% / -3.4%** |
+| **Live HTTP `c1` Greedy (`T=0.0`, 6-prompt)** | 23.55 med / 23.79 mean *(peak 29.58)* | **25.53 med / 26.74 mean** *(peak **35.00**)* | **+8.4% med / +12.4% mean / +18.3% peak** |
+| **Live HTTP `c1` Sampling (`T=0.6`, 6-prompt)** | 21.66 med / 22.48 mean *(peak 27.57)* | **23.11 – 23.52 med / 23.48 – 25.05 mean** *(peak **34.55**)* | **+6.7%–+8.6% med / +25.3% peak** |
+| **Live HTTP `c4` Concurrent (`T=0.0`)** | 42.67 agg / 52.29 sum | **42.23 – 49.79 agg / 53.93 – 58.98 sum** | **Up to +16.7% agg / +12.8% sum** (`~90%` ceiling) |
+| **Short TTFT (`c1` 6-prompt median)** | 592.4 ms | **568.7 ms** | **-4.0%** |
+| **Greedy `DFlash2` (`T=0.0`, `--spec-verify`)** | 51.37 tok/s | **128/128 bitwise exact** *(acc_len=7.94, 10.85 ms draft/cyc)* | **100.00% lossless** |
+| **Cold Startup (`--warmup-on-start`)** | 46.83 s | **46.85 s** *(44.26 s rank0 / 43.39 s rank1)* | Parity |
+| **Memory & Swap (Both Mac Studios)** | 440.8 / 436.7 GiB RSS | **440.8 / 436.7 GiB RSS** (`0.00 MB` swap growth) | `0` IOGPU errors |
+| **Quality, Needles & E2E Modalities** | 104/104 tests | **107/107 tests, 3/3 16K Needle PASS, Vision/Audio/`/v1/responses` PASS** | **100% lossless BF16 + FP8-g32-MSE** |
 
 ---
 
@@ -73,13 +78,28 @@ hf download meta-models/Muse-Spark-Open-DFlash2 --local-dir "$HOME/models/Muse-S
 1. **Custom `FP8-g32-MSE` Quantizer & Co-Located Metal 4.1 Kernels:**
    - 23-point MSE clipping search per 32-element group with exponent-biased FP16 scales, co-located `half2(gate, up)` and `half(down)` weight layouts.
    - `Verify v3` SIMD ALU sustains **1,001–1,013 GB/s** on cold slabs (~100% of M5 Ultra physical DRAM bandwidth).
-2. **v3.0 Prefill & Decode Stack:**
-   - 4-rail TB5 RDMA AllReduce overlapped behind odd-B cross-layer causal `--prefill-v4` (`--chunk 8192`), `FlashPrefill v3`, Zipfian 0-bit-diff flat-tile MoE prefill (`--moe-prefill-flat-sw`), and targeted Split-K BF16 NAX (`--bf16-sk2`).
-   - Lifted 4K prefill from `628.9 → 885.1 tok/s` (+40.7%) and 32K prefill from `654.5 → 902.9 tok/s` (+37.9%).
-3. **Adaptive 16-Node Tree + Batched Adaptive-K NVFP4 DFlash2:**
-   - Full TP=2 NVFP4 DFlash2 draft (`2.52 GiB/rank`), adaptive 16-node speculative tree (`--spec-tree auto --spec-tree-adaptive --spec-tree-16`), and batched adaptive-K (`--batched-draft-k 4 --adaptive-k-batched`), pushing `c4` from `36.2 → 47.0–49.4 tok/s` and `c1` greedy to `51.37 tok/s` (`128/128` exact).
-4. **Streaming True-BF16 Reference Validator (`logits-stream-bf16`):**
+2. **Move 37 Round 2 Prefill Super-Kernels (`+74.5%` 16K/32K Cold Prefill):**
+   - **Direct-Gather `BM=128 BN=64 BK=128` Padded `Ws[64×136]` 8-SG FP8-g32 MoE (`--moe-prefill-seg128`, `--moe-prefill-min 112`):** Eliminates small-tile Zipfian launch overhead and redundant shared-memory copies (`1.67×–1.74×` faster than `flat_sw64` on cold 12.75 GiB slabs; `B=4096: 33.23 → 19.80 ms`).
+   - **Direct-Gather `BM=128 BN=64 BK=64` Padded `Ws[64×72]` 8-SG BF16 MoE (`L0` & `L61`):** Accelerates the two 100%-BF16 MoE boundary layers with the same contiguous sorted-token schedule.
+   - **`BQ=64 BK=64` 8-SG Direct-KV / Direct-Page-Tensor NAX `FlashPrefill v4` (`--flash-prefill-v4`):** Direct BF16 KV / paged-table reads with zero `smKV` copies and 3 barriers/tile (`1.38×–1.43×` faster paged attention prefill; `B=4096 pos=12288: 31.20 → 21.79 ms`).
+3. **Move 37 Round 2 4-Rail TB5 RDMA Transport & Anti-DVFS Keepalive:**
+   - **12 MiB / `3 MiB/rail` Single-WQE Prefill RDMA:** Expands `RDMA_SLOT_BYTES` (`8 → 12 MiB`) and `WIRE_CHUNK_BYTES` (`1 → 3 MiB`) within Apple TB5 RDMA's `15.625 MiB` MR and `3.5 MiB/rail` posted-RECV limits, with `QOS_CLASS_USER_INTERACTIVE` GCD dispatch.
+   - **Dual-Size Zero-Barrier Ping-Pong Streamed RDMA (`--rdma-stream-pp`):** Dual zero-copy `MTLBuffer` send slots (`o_proj` on Slot 0, `moe_down` on Slot 1) collapse `124 → 1` barriers across the 62-layer target verify loop and `10 → 1` across the 5-layer DFlash2 draft loop (`draft_ms_cyc: 11.75 → 10.85 ms`).
+   - **`NSActivityLatencyCritical` + Rank-1 `CtrlOp.warm_gpu`:** Eliminates background launchd AGX DVFS downclocking on Rank 1 and pre-warms GPU clocks + Layer-0 SLC on idle wakeup and multimodal turns.
+4. **Cost-Calibrated Adaptive SpecInfer (`N=12`) + 6/8-Gram PLD Hybrid + `c4` Budget:**
+   - Full TP=2 NVFP4 DFlash2 draft (`2.52 GiB/rank`), cost-calibrated `N=12` adaptive SpecInfer tree (`--spec-tree auto --spec-tree-adaptive --no-spec-tree-16`, keeping `flash_decode_shared` active with `0.95 × cur_tps` marginal gate and strict commit-before-sample 0% bias), strict 6-gram prompt / 8-gram history lookup hybrid (`--spec-pld`), and `--c4-global-budget 20` pushing `c4` up to `49.79 agg / 58.98 sum tok/s` (`~90%` physical ceiling).
+5. **Streaming True-BF16 Reference Validator (`logits-stream-bf16`):**
    - Streams all 62 full-width TP=1 unquantized BF16 layers through a single 24.55 GiB slab to compute exact FP64 reference logits for objective KLD verification.
+
+---
+
+## Acknowledgements & Credits
+
+- **[`@LazyLocalLLM`](https://github.com/LazyLocalLLM/glm53-m5-ultra):** `opt-v8b` Direct-Gather `BM=128 BK=128 Ws[64×136]` 8-SG NAX MoE prefill architecture adapted here for both `FP8-g32-MSE` (`L1–L60`) and `BF16` (`L0/L61`) routed MoE layers.
+- **`@u1tra_instinct` (`drowzeys`) & `@ashxhart` (`TensorFold`):** Apple M5 Ultra Metal 4.1 NAX kernel engineering, memory bandwidth roofline analysis, and dual-Mac Thunderbolt 5 RDMA serving insights.
+- **[`inference-optimisation-skill`](https://github.com/sybil-solutions/inference-optimisation-skill):** Roofline ceilings (`THEORY.md`), serialized `Control → Candidate → Control` A/B ledger, and strict lossless qualification methodology.
+- **[`move-37`](https://github.com/DannyMac180/skills/tree/main/move-37)** ([Attention Heads](https://www.attentionheads.ai/move-37)): First-principles structural reframing behind the zero-duplication FP8-g32-MSE overlay and Round 2 direct-gather / zero-barrier RDMA redesign.
+- **Meta AI:** Upstream [`Muse-Spark-open-816B-A42B`](https://huggingface.co/meta-models/Muse-Spark-open-816B-A42B), [`Muse-Spark-open-816B-A42B-NVFP4`](https://huggingface.co/meta-models/Muse-Spark-open-816B-A42B-NVFP4), and [`Muse-Spark-Open-DFlash2`](https://huggingface.co/meta-models/Muse-Spark-Open-DFlash2) open weights.
 
 ---
 

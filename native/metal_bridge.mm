@@ -79,6 +79,7 @@ struct MMContext {
     id<MTL4ArgumentTable> ka_at;
     id<MTLBuffer> ka_buf;
     uint64_t ka_counter;
+    id<NSObject> latency_activity;
 };
 
 static void* residency_keepalive_main(void* arg) {
@@ -214,6 +215,9 @@ MMContext* mm_init(const char* metallib_path) {
         ctx->ka_at = nil;
         ctx->ka_buf = nil;
         ctx->ka_counter = 0;
+        ctx->latency_activity = [[NSProcessInfo processInfo]
+            beginActivityWithOptions:(NSActivityUserInitiated | NSActivityLatencyCritical | NSActivityIdleSystemSleepDisabled)
+                              reason:@"muse-spark-metal-fp8 TP=2 realtime Metal4 inference"];
         {
             NSString* ka_src = @"#include <metal_stdlib>\nusing namespace metal;\nkernel void mm_ka_noop(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { if (tid == 0) out[0] += 1u; }\n";
             NSError* ka_err = nil;
@@ -289,6 +293,10 @@ void mm_residency_release(MMContext* ctx) {
             ctx->residency = nil;
         }
         ctx->ka_armed.store(false, std::memory_order_release);
+        if (ctx->latency_activity) {
+            [[NSProcessInfo processInfo] endActivity:ctx->latency_activity];
+            ctx->latency_activity = nil;
+        }
         pthread_mutex_unlock(&ctx->queue_lock);
     }
 }

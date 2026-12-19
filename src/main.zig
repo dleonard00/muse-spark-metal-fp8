@@ -264,6 +264,16 @@ fn parseCommonArgs(allocator: Allocator, argv: []const [*:0]const u8) !CommonArg
             res.engine_cfg.flash_prefill_v2 = true;
         } else if (std.mem.eql(u8, a, "--no-flash-prefill-v3")) {
             res.engine_cfg.flash_prefill_v3 = false;
+        } else if (std.mem.eql(u8, a, "--flash-prefill-v4")) {
+            res.engine_cfg.flash_prefill_v4 = true;
+            res.engine_cfg.flash_prefill_v3 = true;
+            res.engine_cfg.flash_prefill_v2 = true;
+        } else if (std.mem.eql(u8, a, "--no-flash-prefill-v4")) {
+            res.engine_cfg.flash_prefill_v4 = false;
+        } else if (std.mem.eql(u8, a, "--rdma-stream-pp")) {
+            res.engine_cfg.rdma_stream_pp = true;
+        } else if (std.mem.eql(u8, a, "--no-rdma-stream-pp")) {
+            res.engine_cfg.rdma_stream_pp = false;
         } else if (std.mem.eql(u8, a, "--bf16-sk2")) {
             res.engine_cfg.bf16_sk2 = true;
         } else if (std.mem.eql(u8, a, "--no-bf16-sk2")) {
@@ -333,6 +343,11 @@ fn parseCommonArgs(allocator: Allocator, argv: []const [*:0]const u8) !CommonArg
             res.engine_cfg.moe_prefill_flat_sw = true;
         } else if (std.mem.eql(u8, a, "--no-moe-prefill-flat-sw")) {
             res.engine_cfg.moe_prefill_flat_sw = false;
+        } else if (std.mem.eql(u8, a, "--moe-prefill-seg128")) {
+            res.engine_cfg.moe_prefill_seg128 = true;
+            res.engine_cfg.moe_compact_indirect = true;
+        } else if (std.mem.eql(u8, a, "--no-moe-prefill-seg128")) {
+            res.engine_cfg.moe_prefill_seg128 = false;
         } else if (std.mem.eql(u8, a, "--moe-decode-v4")) {
             res.engine_cfg.moe_decode_v4 = true;
         } else if (std.mem.eql(u8, a, "--no-moe-decode-v4")) {
@@ -3548,16 +3563,18 @@ fn runFp8PrefillMicrobenches(ctx: *metal.Context) !void {
         gu_pf.group_size |= kernels.MOE_FLAT_TILES_FLAG;
         dn_pf.group_size |= kernels.MOE_FLAT_TILES_FLAG;
 
-        var tt: [6][4]f64 = undefined;
+        var tt: [7][4]f64 = undefined;
         var slab_cur: usize = 0;
         for (0..5) |it| {
-            for (0..6) |vi| {
+            for (0..7) |vi| {
                 const s = slab_cur & 1;
                 slab_cur += 1;
                 try ctx.cmdBegin();
                 try ctx.encBegin();
                 if (vi == 0 or vi == 2) {
                     ks.dispatchMoeBuildBucketsCompact(ctx, inds_b.gpuAddr(), offs_b.gpuAddr(), srts_b.gpuAddr(), ind_b.gpuAddr(), B_m * 8, 256, 32, 64);
+                } else if (vi == 6) {
+                    ks.dispatchMoeBuildBucketsFlat(ctx, inds_b.gpuAddr(), offs_b.gpuAddr(), srts_b.gpuAddr(), ind_b.gpuAddr(), B_m * 8, 256, 64, 64, 128);
                 } else {
                     ks.dispatchMoeBuildBucketsFlat(ctx, inds_b.gpuAddr(), offs_b.gpuAddr(), srts_b.gpuAddr(), ind_b.gpuAddr(), B_m * 8, 256, 32, 64, 64);
                 }
@@ -3593,6 +3610,11 @@ fn runFp8PrefillMicrobenches(ctx: *metal.Context) !void {
                         ctx.barrier();
                         ks.dispatchMoePrefillDownFp8G32Nax(ctx, mid_b.gpuAddr(), offs_b.gpuAddr(), srts_b.gpuAddr(), dn_w_addrs[s], dn_sc_addrs[s], out_b.gpuAddr(), true, ind_b.gpuAddr() + 16, dn_pf);
                     },
+                    6 => { // Move 37 R2 Direct-Gather BM=128 BK=128 Ws[64*136] 8-SG seg128
+                        ks.dispatchMoePrefillGateUpSwigluFp8G32Seg128(ctx, x_b.gpuAddr(), offs_b.gpuAddr(), srts_b.gpuAddr(), gu_w_addrs[s], gu_sc_addrs[s], mid_b.gpuAddr(), ind_b.gpuAddr(), gu_pf);
+                        ctx.barrier();
+                        ks.dispatchMoePrefillDownFp8G32Seg128(ctx, mid_b.gpuAddr(), offs_b.gpuAddr(), srts_b.gpuAddr(), dn_w_addrs[s], dn_sc_addrs[s], out_b.gpuAddr(), ind_b.gpuAddr() + 16, dn_pf);
+                    },
                     else => unreachable,
                 }
                 ctx.encEnd();
@@ -3602,14 +3624,137 @@ fn runFp8PrefillMicrobenches(ctx: *metal.Context) !void {
         }
         const m0 = medianF64(&tt[0]);
         const m1 = medianF64(&tt[1]);
-        const m2 = medianF64(&tt[2]);
-        const m3 = medianF64(&tt[3]);
-        const m4 = medianF64(&tt[4]);
-        const m5 = medianF64(&tt[5]);
+        const m6 = medianF64(&tt[6]);
         std.debug.print(
-            "  B={d:4} (max_hot={d:4}): sw64={d:6.2}ms | flat_sw64={d:6.2}ms ({d:.2}x) | nax4={d:6.2}ms | flat_nax4={d:6.2}ms ({d:.2}x) | flat_nax8={d:6.2}ms ({d:.2}x) | flat_8g4d={d:6.2}ms ({d:.2}x)\n",
-            .{ B_m, max_hot, m0, m1, m0 / @max(m1, 1e-6), m2, m3, m0 / @max(m3, 1e-6), m4, m0 / @max(m4, 1e-6), m5, m0 / @max(m5, 1e-6) },
+            "  B={d:4} (max_hot={d:4}): sw64={d:6.2}ms | flat_sw64={d:6.2}ms ({d:.2}x) | seg128={d:6.2}ms ({d:.2}x vs sw64, {d:.2}x vs flat_sw64)\n",
+            .{ B_m, max_hot, m0, m1, m0 / @max(m1, 1e-6), m6, m0 / @max(m6, 1e-6), m1 / @max(m6, 1e-6) },
         );
+    }
+
+    // Move 37 R2 Dense BF16 NAX (nax_v2 128x64 vs swiz_64x128) at real Muse Spark shapes
+    std.debug.print("\n=== Move 37 R2 BF16 Dense NAX Microbenchmark (nax_v2 vs swiz_64x128) ===\n", .{});
+    const shapes = [_][3]u32{
+        .{ 2048, 9216, 8192 }, // qkvg_proj B0=2048
+        .{ 4096, 9216, 8192 }, // qkvg_proj B0=4096
+        .{ 4096, 8192, 4096 }, // o_proj / post_expert_proj B0=4096
+        .{ 4096, 4096, 8192 }, // pre_expert_proj B0=4096
+    };
+    const d_a = try ctx.allocBuf(4096 * 8192 * 2);
+    defer ctx.freeBuf(d_a);
+    const d_w = try ctx.allocBuf(9216 * 8192 * 2);
+    defer ctx.freeBuf(d_w);
+    const d_c = try ctx.allocBuf(4096 * 9216 * 2);
+    defer ctx.freeBuf(d_c);
+    try ctx.commitResidency();
+    @memset(d_a.contents()[0..d_a.size()], 0x3C);
+    @memset(d_w.contents()[0..d_w.size()], 0x3C);
+    for (shapes) |sh| {
+        const Mm = sh[0];
+        const Nm = sh[1];
+        const Km = sh[2];
+        var tv2: [6]f64 = undefined;
+        var tsw: [6]f64 = undefined;
+        for (0..8) |it| {
+            try ctx.cmdBegin();
+            try ctx.encBegin();
+            ks.dispatchGemmBf16NaxV2(ctx, d_a.gpuAddr(), d_w.gpuAddr(), d_c.gpuAddr(), Mm, Nm, Km);
+            ctx.encEnd();
+            const r0 = try ctx.submitAndWait();
+            try ctx.cmdBegin();
+            try ctx.encBegin();
+            ks.dispatchGemmBf16NaxSwiz64x128(ctx, d_a.gpuAddr(), d_w.gpuAddr(), d_c.gpuAddr(), Mm, Nm, Km);
+            ctx.encEnd();
+            const r1 = try ctx.submitAndWait();
+            if (it >= 2) {
+                const dt0 = if (r0.gpu_end_ns > r0.gpu_start_ns) r0.gpu_end_ns - r0.gpu_start_ns else r0.wall_ns;
+                const dt1 = if (r1.gpu_end_ns > r1.gpu_start_ns) r1.gpu_end_ns - r1.gpu_start_ns else r1.wall_ns;
+                tv2[it - 2] = @as(f64, @floatFromInt(dt0)) / 1e6;
+                tsw[it - 2] = @as(f64, @floatFromInt(dt1)) / 1e6;
+            }
+        }
+        const m_v2 = medianF64(&tv2);
+        const m_sw = medianF64(&tsw);
+        const flops = 2.0 * @as(f64, Mm) * @as(f64, Nm) * @as(f64, Km) / 1e12;
+        std.debug.print("  M={d:4} N={d:4} K={d:4}: nax_v2={d:6.3}ms ({d:5.1} TF) | swiz_64x128={d:6.3}ms ({d:5.1} TF) | speedup={d:.2}x\n", .{
+            Mm, Nm, Km, m_v2, flops / (m_v2 / 1e3), m_sw, flops / (m_sw / 1e3), m_v2 / @max(m_sw, 1e-6),
+        });
+    }
+
+    // Move 37 R2 FlashPrefill v3 vs v4 (direct KV + paged) at HQ=64, HK=8, D=64
+    std.debug.print("\n=== Move 37 R2 FlashPrefill v3 vs v4 (Non-Paged & Paged, HQ=64, HK=8, D=64) ===\n", .{});
+    const fp_cases = [_][3]u32{
+        .{ 2048, 0, 0 },     // global 2K cold
+        .{ 4096, 0, 0 },     // global 4K cold
+        .{ 4096, 12288, 0 }, // global 4K at 16K ctx
+        .{ 4096, 12288, 1 }, // SWA 4K at 16K ctx
+    };
+    const CAP_FP: u32 = 16384;
+    const PAGES_FP: u32 = CAP_FP / 64;
+    const fq = try ctx.allocBuf(4096 * 64 * 64 * 2);
+    defer ctx.freeBuf(fq);
+    const fg = try ctx.allocBuf(4096 * 64 * 64 * 2);
+    defer ctx.freeBuf(fg);
+    const fo = try ctx.allocBuf(4096 * 64 * 64 * 2);
+    defer ctx.freeBuf(fo);
+    const fk = try ctx.allocBuf(@as(usize, 8) * CAP_FP * 64 * 2);
+    defer ctx.freeBuf(fk);
+    const fv = try ctx.allocBuf(@as(usize, 8) * CAP_FP * 64 * 2);
+    defer ctx.freeBuf(fv);
+    const fpt = try ctx.allocBuf(PAGES_FP * 4);
+    defer ctx.freeBuf(fpt);
+    const fdum = try ctx.allocBuf(64);
+    defer ctx.freeBuf(fdum);
+    try ctx.commitResidency();
+    @memset(fq.contents()[0..fq.size()], 0x3C);
+    @memset(fg.contents()[0..fg.size()], 0x3C);
+    @memset(fk.contents()[0..fk.size()], 0x3C);
+    @memset(fv.contents()[0..fv.size()], 0x3C);
+    for (0..PAGES_FP) |pg| fpt.slice(u32)[pg] = @intCast(pg);
+    for (fp_cases) |fc| {
+        const Bf = fc[0];
+        const posf = fc[1];
+        const is_swa = fc[2];
+        const p_lin = kernels.FlashPrefillParams{ .B = Bf, .HQ = 64, .HK = 8, .pos_offset = posf, .kv_capacity = if (is_swa != 0) 2048 else CAP_FP, .is_sliding = is_swa, .kv_mode = 0, .gate_row_stride = 64 * 64, .gate_col_offset = 0 };
+        const p_pg = kernels.FlashPrefillPagedParams{ .B = Bf, .HQ = 64, .HK = 8, .pos_offset = posf, .kv_capacity = if (is_swa != 0) 2048 else CAP_FP, .is_sliding = is_swa, .kv_mode = 0, .gate_row_stride = 64 * 64, .gate_col_offset = 0, .max_pages_per_seq = PAGES_FP, .slot_id = 0 };
+        var t3: [5]f64 = undefined;
+        var t4: [5]f64 = undefined;
+        var tp3: [5]f64 = undefined;
+        var tp4: [5]f64 = undefined;
+        for (0..7) |it| {
+            try ctx.cmdBegin();
+            try ctx.encBegin();
+            ks.dispatchFlashPrefillGqaGateV3(ctx, fq.gpuAddr(), fk.gpuAddr(), fv.gpuAddr(), fdum.gpuAddr(), fdum.gpuAddr(), fg.gpuAddr(), fo.gpuAddr(), p_lin);
+            ctx.encEnd();
+            const r0 = try ctx.submitAndWait();
+            try ctx.cmdBegin();
+            try ctx.encBegin();
+            ks.dispatchFlashPrefillGqaGateV4(ctx, fq.gpuAddr(), fk.gpuAddr(), fv.gpuAddr(), fdum.gpuAddr(), fdum.gpuAddr(), fg.gpuAddr(), fo.gpuAddr(), p_lin);
+            ctx.encEnd();
+            const r1 = try ctx.submitAndWait();
+            try ctx.cmdBegin();
+            try ctx.encBegin();
+            ks.dispatchFlashPrefillGqaGatePagedV3(ctx, fq.gpuAddr(), fk.gpuAddr(), fv.gpuAddr(), fdum.gpuAddr(), fdum.gpuAddr(), fg.gpuAddr(), fo.gpuAddr(), fpt.gpuAddr(), p_pg);
+            ctx.encEnd();
+            const r2 = try ctx.submitAndWait();
+            try ctx.cmdBegin();
+            try ctx.encBegin();
+            ks.dispatchFlashPrefillGqaGatePagedV4(ctx, fq.gpuAddr(), fk.gpuAddr(), fv.gpuAddr(), fdum.gpuAddr(), fdum.gpuAddr(), fg.gpuAddr(), fo.gpuAddr(), fpt.gpuAddr(), p_pg);
+            ctx.encEnd();
+            const r3 = try ctx.submitAndWait();
+            if (it >= 2) {
+                t3[it - 2] = @as(f64, @floatFromInt(if (r0.gpu_end_ns > r0.gpu_start_ns) r0.gpu_end_ns - r0.gpu_start_ns else r0.wall_ns)) / 1e6;
+                t4[it - 2] = @as(f64, @floatFromInt(if (r1.gpu_end_ns > r1.gpu_start_ns) r1.gpu_end_ns - r1.gpu_start_ns else r1.wall_ns)) / 1e6;
+                tp3[it - 2] = @as(f64, @floatFromInt(if (r2.gpu_end_ns > r2.gpu_start_ns) r2.gpu_end_ns - r2.gpu_start_ns else r2.wall_ns)) / 1e6;
+                tp4[it - 2] = @as(f64, @floatFromInt(if (r3.gpu_end_ns > r3.gpu_start_ns) r3.gpu_end_ns - r3.gpu_start_ns else r3.wall_ns)) / 1e6;
+            }
+        }
+        const m3 = medianF64(&t3);
+        const m4 = medianF64(&t4);
+        const mp3 = medianF64(&tp3);
+        const mp4 = medianF64(&tp4);
+        std.debug.print("  B={d:4} pos={d:5} swa={d}: lin v3={d:6.3}ms v4={d:6.3}ms ({d:.2}x) | paged v3={d:6.3}ms v4={d:6.3}ms ({d:.2}x)\n", .{
+            Bf, posf, is_swa, m3, m4, m3 / @max(m4, 1e-6), mp3, mp4, mp3 / @max(mp4, 1e-6),
+        });
     }
 }
 

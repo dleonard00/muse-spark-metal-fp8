@@ -185,12 +185,12 @@ case "$cmd" in
     stop_cluster
     check_mutual_exclusion
     sync_cluster
-    default_serve_args=(--mode exact --kv bf16 --moe-decode-v2 --nax-v2 --flash-prefill-v3 --bf16-sk2 --prefix-cache --paged-kv --max-batch 4 --moe-verify-v3 --fused-weights --batched-spec --prefill-v3 --prefill-v4 --chunk 8192 --radix-draft-cache --flash-decode-v2 --mm-fast --batched-draft --batched-draft-k 4 --adaptive-k-batched --lm-head-nax --flash-decode-shared --moe-prefill-min 161 --moe-prefill-flat-sw --warmup-on-start)
+    default_serve_args=(--mode exact --kv bf16 --moe-decode-v2 --nax-v2 --flash-prefill-v4 --bf16-sk2 --prefix-cache --paged-kv --max-batch 4 --moe-verify-v3 --fused-weights --batched-spec --prefill-v3 --prefill-v4 --chunk 8192 --radix-draft-cache --flash-decode-v2 --mm-fast --batched-draft --batched-draft-k 4 --adaptive-k-batched --c4-global-budget 20 --lm-head-nax --flash-decode-shared --moe-prefill-min 112 --moe-prefill-seg128 --warmup-on-start)
     r0_draft=()
     r1_draft=()
     if [[ -d "$DFLASH2_DIR" ]]; then
-      r0_draft=(--spec dflash2 --draft-model "$DFLASH2_DIR" --draft-mode nvfp4 --spec-tree auto --spec-tree-adaptive --spec-tree-16)
-      r1_draft=(--spec dflash2 --draft-model "$PEER_DFLASH2_DIR" --draft-mode nvfp4 --spec-tree auto --spec-tree-adaptive --spec-tree-16)
+      r0_draft=(--spec dflash2 --draft-model "$DFLASH2_DIR" --draft-mode nvfp4 --spec-tree auto --spec-tree-adaptive --no-spec-tree-16 --spec-pld)
+      r1_draft=(--spec dflash2 --draft-model "$PEER_DFLASH2_DIR" --draft-mode nvfp4 --spec-tree auto --spec-tree-adaptive --no-spec-tree-16 --spec-pld)
     fi
     r0_serve_args=(--model "$MODEL_DIR" --fp8-overlay "$FP8_OVERLAY_DIR" --port "$SERVE_PORT" --peer "$TB_PEER_IP" --rdma-port "$RDMA_PORT" --dev0 "$DEV0" --dev1 "$DEV1" --dev2 "$DEV2" --dev3 "$DEV3" "${default_serve_args[@]}" ${r0_draft[@]+"${r0_draft[@]}"} "$@")
     r1_serve_args=(--model "$PEER_MODEL_DIR" --fp8-overlay "$PEER_FP8_OVERLAY_DIR" --port "$SERVE_PORT" --peer "$TB_PEER_IP" --rdma-port "$RDMA_PORT" --dev0 "$DEV0" --dev1 "$DEV1" --dev2 "$DEV2" --dev3 "$DEV3" "${default_serve_args[@]}" ${r1_draft[@]+"${r1_draft[@]}"} "$@")

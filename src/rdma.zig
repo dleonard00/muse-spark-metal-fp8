@@ -17,7 +17,13 @@ extern "c" fn rdma_rank(ctx: *const RdmaContext) i32;
 extern "c" fn rdma_num_rails(ctx: *const RdmaContext) i32;
 extern "c" fn rdma_send_buf(ctx: *RdmaContext) ?*anyopaque;
 extern "c" fn rdma_recv_buf(ctx: *RdmaContext) ?*anyopaque;
+extern "c" fn rdma_send_buf_slot(ctx: *RdmaContext, slot: i32) ?*anyopaque;
+extern "c" fn rdma_recv_buf_slot(ctx: *RdmaContext, slot: i32) ?*anyopaque;
 extern "c" fn rdma_slot_bytes(ctx: *const RdmaContext) usize;
+extern "c" fn rdma_stream_max_bytes(ctx: *const RdmaContext) usize;
+extern "c" fn rdma_stream_begin_dual(ctx: *RdmaContext, nbytes0: usize, nbytes1: usize) i32;
+extern "c" fn rdma_stream_repost_recv(ctx: *RdmaContext, slot: i32) i32;
+extern "c" fn rdma_stream_allreduce_sum_bf16(ctx: *RdmaContext, slot: i32, in_ptr: [*]const u16, out_ptr: [*]u16, count: usize) i32;
 extern "c" fn rdma_barrier(ctx: *RdmaContext) i32;
 extern "c" fn rdma_exchange(ctx: *RdmaContext, send_ptr: *const anyopaque, recv_ptr: *anyopaque, nbytes: usize) i32;
 extern "c" fn rdma_allreduce_sum_bf16(ctx: *RdmaContext, in_ptr: [*]const u16, out_ptr: [*]u16, count: usize) i32;
@@ -71,8 +77,32 @@ pub const Rdma = struct {
         return rdma_recv_buf(self.ptr).?;
     }
 
+    pub fn sendBufSlotPtr(self: *Rdma, slot: i32) *anyopaque {
+        return rdma_send_buf_slot(self.ptr, slot).?;
+    }
+
+    pub fn recvBufSlotPtr(self: *Rdma, slot: i32) *anyopaque {
+        return rdma_recv_buf_slot(self.ptr, slot).?;
+    }
+
     pub fn slotBytes(self: *const Rdma) usize {
         return rdma_slot_bytes(self.ptr);
+    }
+
+    pub fn streamMaxBytes(self: *const Rdma) usize {
+        return rdma_stream_max_bytes(self.ptr);
+    }
+
+    pub fn streamBeginDual(self: *Rdma, nbytes0: usize, nbytes1: usize) !void {
+        if (rdma_stream_begin_dual(self.ptr, nbytes0, nbytes1) != 0) return error.RdmaStreamBeginFailed;
+    }
+
+    pub fn streamRepostRecv(self: *Rdma, slot: i32) !void {
+        if (rdma_stream_repost_recv(self.ptr, slot) != 0) return error.RdmaStreamRepostFailed;
+    }
+
+    pub fn streamAllReduceSumBf16(self: *Rdma, slot: i32, in_ptr: [*]const u16, out_ptr: [*]u16, count: usize) !void {
+        if (rdma_stream_allreduce_sum_bf16(self.ptr, slot, in_ptr, out_ptr, count) != 0) return error.RdmaStreamAllReduceFailed;
     }
 
     pub fn barrier(self: *Rdma) !void {

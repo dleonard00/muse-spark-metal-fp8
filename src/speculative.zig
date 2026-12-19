@@ -1026,27 +1026,39 @@ pub const PldMatcher = struct {
     /// Maps hash of n-gram ending at position `pos` -> most recent `pos`
     tab4: []u32,
     tab3: []u32,
+    tab6: []u32,
+    tab8: []u32,
 
     pub fn init(allocator: Allocator) !PldMatcher {
         const t4 = try allocator.alloc(u32, TABLE_SIZE);
         errdefer allocator.free(t4);
         const t3 = try allocator.alloc(u32, TABLE_SIZE);
         errdefer allocator.free(t3);
+        const t6 = try allocator.alloc(u32, TABLE_SIZE);
+        errdefer allocator.free(t6);
+        const t8 = try allocator.alloc(u32, TABLE_SIZE);
+        errdefer allocator.free(t8);
         @memset(t4, EMPTY);
         @memset(t3, EMPTY);
-        return .{ .allocator = allocator, .tab4 = t4, .tab3 = t3 };
+        @memset(t6, EMPTY);
+        @memset(t8, EMPTY);
+        return .{ .allocator = allocator, .tab4 = t4, .tab3 = t3, .tab6 = t6, .tab8 = t8 };
     }
 
     pub fn deinit(self: *PldMatcher) void {
         self.history.deinit(self.allocator);
         self.allocator.free(self.tab4);
         self.allocator.free(self.tab3);
+        self.allocator.free(self.tab6);
+        self.allocator.free(self.tab8);
     }
 
     pub fn reset(self: *PldMatcher) void {
         self.history.clearRetainingCapacity();
         @memset(self.tab4, EMPTY);
         @memset(self.tab3, EMPTY);
+        @memset(self.tab6, EMPTY);
+        @memset(self.tab8, EMPTY);
     }
 
     inline fn hash3(a: u32, b: u32, c: u32) usize {
@@ -1067,6 +1079,17 @@ pub const PldMatcher = struct {
         return @intCast((h ^ (h >> 32)) & TABLE_MASK);
     }
 
+    inline fn hashSlice(toks: []const u32, last_tok: u32) usize {
+        var h: u64 = 0xCBF29CE484222325;
+        for (toks) |t| {
+            h ^= @as(u64, t);
+            h *%= 0x100000001B3;
+        }
+        h ^= @as(u64, last_tok);
+        h *%= 0x100000001B3;
+        return @intCast((h ^ (h >> 32)) & TABLE_MASK);
+    }
+
     pub fn appendTokens(self: *PldMatcher, toks: []const u32) !void {
         const old_len = self.history.items.len;
         try self.history.appendSlice(self.allocator, toks);
@@ -1079,7 +1102,62 @@ pub const PldMatcher = struct {
             if (pos >= 3) {
                 self.tab4[hash4(h[pos - 3], h[pos - 2], h[pos - 1], h[pos])] = @intCast(pos);
             }
+            if (pos >= 5) {
+                self.tab6[hashSlice(h[pos - 5 .. pos], h[pos])] = @intCast(pos);
+            }
+            if (pos >= 7) {
+                self.tab8[hashSlice(h[pos - 7 .. pos], h[pos])] = @intCast(pos);
+            }
         }
+    }
+
+    /// Move 37 R2 Strict 6/8-Gram Prompt-Lookup Hybrid:
+    /// - 8-gram anywhere in history (greedy `allow_history`) or inside prompt (`!allow_history`)
+    /// - 6-gram strictly inside `prompt_len` (zero prose false triggers, 0.0 ms draft cost on RAG/code!)
+    pub fn proposeStrict68(
+        self: *const PldMatcher,
+        anchor_tok: u32,
+        out: []u32,
+        prompt_len: usize,
+        allow_history: bool,
+    ) usize {
+        const h = self.history.items;
+        const max_k = out.len;
+        if (max_k == 0 or h.len < 5) return 0;
+
+        // 1. Try 8-gram match
+        if (h.len >= 7) {
+            const pref7 = h[h.len - 7 .. h.len];
+            const slot = self.tab8[hashSlice(pref7, anchor_tok)];
+            if (slot != EMPTY and slot >= 7) {
+                const idx: usize = slot;
+                const bound_ok = if (allow_history) (idx + 1 < h.len) else (idx + 1 < @min(prompt_len, h.len));
+                if (bound_ok and h[idx] == anchor_tok and std.mem.eql(u32, h[idx - 7 .. idx], pref7)) {
+                    const avail = @min(max_k, h.len - (idx + 1));
+                    if (avail >= 2) {
+                        @memcpy(out[0..avail], h[idx + 1 .. idx + 1 + avail]);
+                        return avail;
+                    }
+                }
+            }
+        }
+
+        // 2. Try 6-gram match strictly inside prompt (greedy only)
+        if (allow_history and h.len >= 5 and prompt_len > 6) {
+            const pref5 = h[h.len - 5 .. h.len];
+            const slot = self.tab6[hashSlice(pref5, anchor_tok)];
+            if (slot != EMPTY and slot >= 5) {
+                const idx: usize = slot;
+                if (idx + 1 < @min(prompt_len, h.len) and h[idx] == anchor_tok and std.mem.eql(u32, h[idx - 5 .. idx], pref5)) {
+                    const avail = @min(max_k, h.len - (idx + 1));
+                    if (avail >= 2) {
+                        @memcpy(out[0..avail], h[idx + 1 .. idx + 1 + avail]);
+                        return avail;
+                    }
+                }
+            }
+        }
+        return 0;
     }
 
     /// Look up the longest recent exact match for the suffix ending at `history[len-1]`
@@ -3247,6 +3325,12 @@ pub const Speculator = struct {
             .ctx_lens = ctx_lens,
         };
 
+        const b_bytes: usize = @as(usize, B) * constants.HIDDEN_SIZE * 2;
+        const use_df_stream = if (rdma) |r| (b_bytes <= r.streamMaxBytes()) else false;
+        if (use_df_stream) {
+            try rdma.?.streamBeginDual(b_bytes, b_bytes);
+        }
+
         for (0..DRAFT_NUM_LAYERS) |l| {
             const lw = &self.dflash2_layers[l];
             if (l == 0) {
@@ -3284,7 +3368,12 @@ pub const Speculator = struct {
             try ctx.submitAndWaitFast();
             if (rdma) |r| {
                 const ptr = self.branch_buf.asSlice(u16).ptr;
-                try r.allReduceSumBf16(ptr, ptr, @as(usize, B) * constants.HIDDEN_SIZE);
+                if (use_df_stream) {
+                    try r.streamAllReduceSumBf16(0, ptr, ptr, @as(usize, B) * constants.HIDDEN_SIZE);
+                    if (l + 1 < DRAFT_NUM_LAYERS) try r.streamRepostRecv(0);
+                } else {
+                    try r.allReduceSumBf16(ptr, ptr, @as(usize, B) * constants.HIDDEN_SIZE);
+                }
             }
 
             try ctx.cmdBegin();
@@ -3307,7 +3396,12 @@ pub const Speculator = struct {
             try ctx.submitAndWaitFast();
             if (rdma) |r| {
                 const ptr = self.branch_buf.asSlice(u16).ptr;
-                try r.allReduceSumBf16(ptr, ptr, @as(usize, B) * constants.HIDDEN_SIZE);
+                if (use_df_stream) {
+                    try r.streamAllReduceSumBf16(1, ptr, ptr, @as(usize, B) * constants.HIDDEN_SIZE);
+                    if (l + 1 < DRAFT_NUM_LAYERS) try r.streamRepostRecv(1);
+                } else {
+                    try r.allReduceSumBf16(ptr, ptr, @as(usize, B) * constants.HIDDEN_SIZE);
+                }
             }
 
             try ctx.cmdBegin();
@@ -3642,6 +3736,12 @@ pub const Speculator = struct {
         dk.dispatchEmbedRaw(ctx, self.tok_ids.gpu_addr, target_weights.embed_tokens.gpu_addr, self.h_buf.gpu_addr, B);
         ctx.barrier();
 
+        const b_bytes: usize = @as(usize, B) * constants.HIDDEN_SIZE * 2;
+        const use_df_stream = if (rdma) |r| (b_bytes <= r.streamMaxBytes()) else false;
+        if (use_df_stream) {
+            try rdma.?.streamBeginDual(b_bytes, b_bytes);
+        }
+
         for (0..DRAFT_NUM_LAYERS) |l| {
             const lw = &self.dflash2_layers[l];
             if (l == 0) {
@@ -3716,7 +3816,12 @@ pub const Speculator = struct {
             try ctx.submitAndWaitFast();
             if (rdma) |r| {
                 const ptr = self.branch_buf.asSlice(u16).ptr;
-                try r.allReduceSumBf16(ptr, ptr, @as(usize, B) * constants.HIDDEN_SIZE);
+                if (use_df_stream) {
+                    try r.streamAllReduceSumBf16(0, ptr, ptr, @as(usize, B) * constants.HIDDEN_SIZE);
+                    if (l + 1 < DRAFT_NUM_LAYERS) try r.streamRepostRecv(0);
+                } else {
+                    try r.allReduceSumBf16(ptr, ptr, @as(usize, B) * constants.HIDDEN_SIZE);
+                }
             }
 
             try ctx.cmdBegin();
@@ -3747,7 +3852,12 @@ pub const Speculator = struct {
             try ctx.submitAndWaitFast();
             if (rdma) |r| {
                 const ptr = self.branch_buf.asSlice(u16).ptr;
-                try r.allReduceSumBf16(ptr, ptr, @as(usize, B) * constants.HIDDEN_SIZE);
+                if (use_df_stream) {
+                    try r.streamAllReduceSumBf16(1, ptr, ptr, @as(usize, B) * constants.HIDDEN_SIZE);
+                    if (l + 1 < DRAFT_NUM_LAYERS) try r.streamRepostRecv(1);
+                } else {
+                    try r.allReduceSumBf16(ptr, ptr, @as(usize, B) * constants.HIDDEN_SIZE);
+                }
             }
 
             try ctx.cmdBegin();

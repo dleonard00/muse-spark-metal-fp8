@@ -127,6 +127,10 @@ pub const EngineConfig = struct {
     flash_prefill_v2: bool = false,
     /// Phase 15 Lever P15-L2: 5-barrier BQ=64, BK=64 FlashPrefill v3 (non-paged + paged)
     flash_prefill_v3: bool = false,
+    /// Move 37 R2: Direct-KV / Direct-Page-Tensor 8-SG BQ=64 BK=64 FlashPrefill v4 (BF16 KV, 1.40x-1.43x faster)
+    flash_prefill_v4: bool = false,
+    /// Move 37 R2: Dual-Size Zero-Barrier Ping-Pong Streamed RDMA for decode/verify (124 barriers -> 1)
+    rdma_stream_pp: bool = true,
     /// Phase 14 Lever P14-L4: Split-K=2 NAX BF16 GEMM for M=9..32 on qkvg/pre_expert_proj (N<=5120, K>=8192)
     bf16_sk2: bool = false,
     /// Phase 6 Lever P6-L7a: load-time lossless FP8 quantization for DFlash2 drafter
@@ -169,6 +173,8 @@ pub const EngineConfig = struct {
     moe_prefill_flat_nax_sg8: bool = false,
     /// Move 1: Flattened (expert, m_tile_64) work-stealing on SW BM=64 MoE prefill (`--moe-prefill-flat-sw`)
     moe_prefill_flat_sw: bool = false,
+    /// Move 37 R2: Direct-Gather BM=128 BK=128 Ws[64*136] 8-SG FP8-g32 MoE prefill (`--moe-prefill-seg128`, 1.67x-1.74x faster)
+    moe_prefill_seg128: bool = false,
     /// Track 3: Cooperative `sm_fp8_lut[256]` + `tg=128 2R/SG` down FP8-g32 decode & verify (`--moe-decode-v4`)
     moe_decode_v4: bool = false,
     /// Phase 7 Lever P7-L8: BK=64 vectorized FlashDecode v2 (1.47x-1.73x faster @ 32K-128K)
@@ -267,6 +273,7 @@ pub const CtrlOp = enum(u32) {
     draft_propose_tree = 12, // P7-L6: DFlash2 backbone + 12-node 2-branch tree proposal
     draft_propose_batched = 13, // P8-L1: batched multi-slot DFlash2 proposal (up to 4 slots in 1 pass!)
     draft_ingest_batched = 14, // P8-L1: batched multi-slot DFlash2 context ingest (up to 32 rows in 1 pass!)
+    warm_gpu = 15, // Move 37 R2: Rank-1 Zero-Gap GPU Keepalive + Layer-0 SLC Pre-Warm (non-blocking)
 };
 
 pub const CtrlFlags = struct {
@@ -1824,6 +1831,7 @@ pub const Engine = struct {
     ctx: metal.Context,
     rdma: ?rdma_mod.Rdma = null,
     zc_send: ?metal.Buffer = null,
+    zc_send_1: ?metal.Buffer = null,
     zc_recv: ?metal.Buffer = null,
 
     weights: weights_mod.ModelWeights,
@@ -1863,6 +1871,7 @@ pub const Engine = struct {
         // Initialize dual-rail Thunderbolt 5 RDMA when world_size == 2
         var rdma_opt: ?rdma_mod.Rdma = null;
         var zc_send_opt: ?metal.Buffer = null;
+        var zc_send_1_opt: ?metal.Buffer = null;
         var zc_recv_opt: ?metal.Buffer = null;
         if (config.world_size == 2) {
             var r = try rdma_mod.Rdma.initRails(
@@ -1879,21 +1888,25 @@ pub const Engine = struct {
 
             const zs = try ctx.wrapNoCopy(r.sendBufPtr(), r.slotBytes());
             errdefer ctx.freeBuf(zs);
+            const zs1 = try ctx.wrapNoCopy(r.sendBufSlotPtr(1), r.slotBytes());
+            errdefer ctx.freeBuf(zs1);
             const zr = try ctx.wrapNoCopy(r.recvBufPtr(), r.slotBytes());
             errdefer ctx.freeBuf(zr);
             try ctx.commitResidency();
 
             rdma_opt = r;
             zc_send_opt = zs;
+            zc_send_1_opt = zs1;
             zc_recv_opt = zr;
             if (config.verbose) {
-                std.debug.print("[engine] rank={d} RDMA ready: rails={d}, slot={d} MiB (zero-copy MTLBuffer OK)\n", .{
+                std.debug.print("[engine] rank={d} RDMA ready: rails={d}, slot={d} MiB (zero-copy dual-slot MTLBuffer OK)\n", .{
                     config.rank, r.numRails(), r.slotBytes() / (1024 * 1024),
                 });
             }
         }
         errdefer {
             if (zc_recv_opt) |b| ctx.freeBuf(b);
+            if (zc_send_1_opt) |b| ctx.freeBuf(b);
             if (zc_send_opt) |b| ctx.freeBuf(b);
             if (rdma_opt) |*r| r.deinit();
         }
@@ -2070,6 +2083,7 @@ pub const Engine = struct {
             .ctx = ctx,
             .rdma = rdma_opt,
             .zc_send = zc_send_opt,
+            .zc_send_1 = zc_send_1_opt,
             .zc_recv = zc_recv_opt,
             .weights = weights,
             .kernels = kernels,
@@ -2106,6 +2120,7 @@ pub const Engine = struct {
         self.kernels.deinit();
         self.weights.deinit(&self.ctx);
         if (self.zc_recv) |b| self.ctx.freeBuf(b);
+        if (self.zc_send_1) |b| self.ctx.freeBuf(b);
         if (self.zc_send) |b| self.ctx.freeBuf(b);
         // Destroy Metal context (drains GPU, detaches residency set, removes & commits all allocations, ends residency)
         // strictly BEFORE freeing RDMA send/recv backing pages to prevent IOConnectUnmapMemory kr=0xe00002c2.
@@ -2385,16 +2400,20 @@ pub const Engine = struct {
         if (B >= self.config.effectiveMoePrefillMinBatch()) {
             var gu_p = kernels_mod.MoePrefillParams{ .B = B_u32, .N = LOCAL_MOE_INTER, .K = MH_u32 };
             var dn_p = kernels_mod.MoePrefillParams{ .B = B_u32, .N = MH_u32, .K = LOCAL_MOE_INTER };
-            const use_flat_nax_sg8 = self.config.moe_prefill_flat_nax_sg8 and fmt == .fp8_g32;
-            const use_flat_nax = !use_flat_nax_sg8 and self.config.moe_prefill_flat_nax and fmt == .fp8_g32;
-            const use_flat_sw = !use_flat_nax_sg8 and !use_flat_nax and self.config.moe_prefill_flat_sw and fmt == .fp8_g32;
+            const use_seg128 = self.config.moe_prefill_seg128 and self.config.moe_compact_indirect and (fmt == .fp8_g32 or (fmt == .bf16 and lw.experts.fused_gate_up));
+            const use_flat_nax_sg8 = !use_seg128 and self.config.moe_prefill_flat_nax_sg8 and fmt == .fp8_g32;
+            const use_flat_nax = !use_seg128 and !use_flat_nax_sg8 and self.config.moe_prefill_flat_nax and fmt == .fp8_g32;
+            const use_flat_sw = !use_seg128 and !use_flat_nax_sg8 and !use_flat_nax and self.config.moe_prefill_flat_sw and fmt == .fp8_g32;
             const bm64_min: usize = if (self.config.moe_prefill_nax or use_flat_nax or use_flat_nax_sg8 or use_flat_sw) 1024 else 1536;
-            const use_bm64 = self.config.prefill_v3 and B >= bm64_min and fmt == .fp8_g32;
-            const use_flat = self.config.moe_compact_indirect and (use_flat_nax or use_flat_nax_sg8 or (use_flat_sw and use_bm64));
-            const flat_tile_m: u32 = if (use_bm64) 64 else 32;
-            const tile_n: u32 = if (fmt == .fp8) 4 else 64;
+            const use_bm64 = !use_seg128 and self.config.prefill_v3 and B >= bm64_min and fmt == .fp8_g32;
+            const use_flat = self.config.moe_compact_indirect and (use_seg128 or use_flat_nax or use_flat_nax_sg8 or (use_flat_sw and use_bm64));
+            const flat_tile_m: u32 = if (use_seg128) 128 else if (use_bm64) 64 else 32;
+            const tile_n_gu: u32 = if (fmt == .fp8) 4 else if (use_seg128) 32 else 64;
+            const tile_n_dn: u32 = if (fmt == .fp8) 4 else 64;
             const tx_gu: u32 = if (fmt == .fp8)
                 128
+            else if (use_seg128)
+                256
             else if (use_flat_nax_sg8 and use_bm64)
                 self.kernels.nax_simd_width * 8
             else if (use_flat_nax or use_flat_nax_sg8 or self.config.moe_prefill_nax)
@@ -2403,6 +2422,8 @@ pub const Engine = struct {
                 self.kernels.nax_simd_width * (if (use_bm64) @as(u32, 8) else @as(u32, 4));
             const tx_dn: u32 = if (fmt == .fp8)
                 128
+            else if (use_seg128)
+                256
             else if (use_flat_nax or use_flat_nax_sg8 or self.config.moe_prefill_nax)
                 self.kernels.nax_simd_width * 4
             else
@@ -2411,8 +2432,8 @@ pub const Engine = struct {
                 const bp = kernels_mod.MoeBucketFlatParams{
                     .total_routes = B_u32 * @as(u32, constants.TOP_K),
                     .num_experts = @intCast(constants.NUM_EXPERTS),
-                    .grid_x_gu = (gu_p.N + tile_n - 1) / tile_n,
-                    .grid_x_dn = (dn_p.N + tile_n - 1) / tile_n,
+                    .grid_x_gu = (gu_p.N + tile_n_gu - 1) / tile_n_gu,
+                    .grid_x_dn = (dn_p.N + tile_n_dn - 1) / tile_n_dn,
                     .tile_m = flat_tile_m,
                     .max_tiles = kernels_mod.MOE_FLAT_MAX_TILES,
                 };
@@ -2426,8 +2447,8 @@ pub const Engine = struct {
                 const bp = kernels_mod.MoeBucketCompactParams{
                     .total_routes = B_u32 * @as(u32, constants.TOP_K),
                     .num_experts = @intCast(constants.NUM_EXPERTS),
-                    .grid_x_gu = (gu_p.N + tile_n - 1) / tile_n,
-                    .grid_x_dn = (dn_p.N + tile_n - 1) / tile_n,
+                    .grid_x_gu = (gu_p.N + tile_n_gu - 1) / tile_n_gu,
+                    .grid_x_dn = (dn_p.N + tile_n_dn - 1) / tile_n_dn,
                 };
                 bank.at_buckets_compact.setAddr(4, self.ctx.pushConstants(kernels_mod.MoeBucketCompactParams, &bp));
                 self.ctx.setPipeline(self.kernels.moe_build_expert_buckets_compact);
@@ -2450,9 +2471,11 @@ pub const Engine = struct {
             t.at_moe_gu_bat.setAddr(gu_bat_pslot, self.ctx.pushConstants(kernels_mod.MoePrefillParams, &gu_p));
             self.ctx.setPipeline(switch (fmt) {
                 .nvfp4 => if (self.config.nax_v2) self.kernels.moe_prefill_gate_up_swiglu_nvfp4_v2 else self.kernels.moe_prefill_gate_up_swiglu_nvfp4,
-                .bf16 => self.kernels.moe_prefill_gate_up_swiglu_bf16,
+                .bf16 => if (use_seg128) self.kernels.moe_prefill_gate_up_swiglu_bf16_seg128 else self.kernels.moe_prefill_gate_up_swiglu_bf16,
                 .fp8 => self.kernels.moe_prefill_gate_up_swiglu_fp8,
-                .fp8_g32 => if (use_flat_nax_sg8 and use_bm64)
+                .fp8_g32 => if (use_seg128)
+                    self.kernels.moe_prefill_gate_up_swiglu_fp8_g32_seg128
+                else if (use_flat_nax_sg8 and use_bm64)
                     self.kernels.moe_prefill_gate_up_swiglu_fp8_g32_bm64_nax_sg8_fused
                 else if (self.config.moe_prefill_nax or use_flat_nax or use_flat_nax_sg8)
                     (if (use_bm64) self.kernels.moe_prefill_gate_up_swiglu_fp8_g32_bm64_nax_fused else self.kernels.moe_prefill_gate_up_swiglu_fp8_g32_nax_fused)
@@ -2463,16 +2486,18 @@ pub const Engine = struct {
             if (self.config.moe_compact_indirect) {
                 self.ctx.dispatchTgIndirect(self.scratch.moe_indirect_args.gpu_addr, tx_gu, 1, 1);
             } else {
-                self.ctx.dispatchTg((gu_p.N + tile_n - 1) / tile_n, gu_p.num_experts, 1, tx_gu, 1, 1);
+                self.ctx.dispatchTg((gu_p.N + tile_n_gu - 1) / tile_n_gu, gu_p.num_experts, 1, tx_gu, 1, 1);
             }
             self.ctx.barrier();
 
             t.at_moe_dn_bat.setAddr(dn_bat_pslot, self.ctx.pushConstants(kernels_mod.MoePrefillParams, &dn_p));
             self.ctx.setPipeline(switch (fmt) {
                 .nvfp4 => self.kernels.moe_prefill_down_nvfp4,
-                .bf16 => self.kernels.moe_prefill_down_bf16,
+                .bf16 => if (use_seg128) self.kernels.moe_prefill_down_bf16_seg128 else self.kernels.moe_prefill_down_bf16,
                 .fp8 => self.kernels.moe_prefill_down_fp8,
-                .fp8_g32 => if (self.config.moe_prefill_nax or use_flat_nax or use_flat_nax_sg8)
+                .fp8_g32 => if (use_seg128)
+                    self.kernels.moe_prefill_down_fp8_g32_seg128
+                else if (self.config.moe_prefill_nax or use_flat_nax or use_flat_nax_sg8)
                     (if (use_bm64) self.kernels.moe_prefill_down_fp8_g32_bm64_nax else self.kernels.moe_prefill_down_fp8_g32_nax)
                 else
                     (if (use_bm64) self.kernels.moe_prefill_down_fp8_g32_bm64 else self.kernels.moe_prefill_down_fp8_g32),
@@ -2481,7 +2506,7 @@ pub const Engine = struct {
             if (self.config.moe_compact_indirect) {
                 self.ctx.dispatchTgIndirect(self.scratch.moe_indirect_args.gpu_addr + 16, tx_dn, 1, 1);
             } else {
-                self.ctx.dispatchTg((dn_p.N + tile_n - 1) / tile_n, dn_p.num_experts, 1, tx_dn, 1, 1);
+                self.ctx.dispatchTg((dn_p.N + tile_n_dn - 1) / tile_n_dn, dn_p.num_experts, 1, tx_dn, 1, 1);
             }
         } else if (self.config.moe_verify_dedup and B >= 2 and fmt != .fp8) {
             var gu_p = kernels_mod.MoePrefillParams{ .B = B_u32, .N = LOCAL_MOE_INTER, .K = MH_u32 };
@@ -2841,7 +2866,9 @@ pub const Engine = struct {
                 .max_pages_per_seq = self.kv.max_pages_per_seq,
                 .slot_id = slot_id,
             };
-            if (self.config.flash_prefill_v3) {
+            if (self.config.flash_prefill_v4 and kv_mode_u32 == 0 and (is_sliding_u32 == 0 or (kvl.capacity % 64) == 0)) {
+                self.kernels.dispatchFlashPrefillGqaGatePagedV4(&self.ctx, q_addr, kvl.k_data.gpu_addr, kvl.v_data.gpu_addr, k_sc_addr, v_sc_addr, qkvg_addr, attn_addr, self.scratch.page_table.gpu_addr, fp_pg);
+            } else if (self.config.flash_prefill_v3) {
                 self.kernels.dispatchFlashPrefillGqaGatePagedV3(&self.ctx, q_addr, kvl.k_data.gpu_addr, kvl.v_data.gpu_addr, k_sc_addr, v_sc_addr, qkvg_addr, attn_addr, self.scratch.page_table.gpu_addr, fp_pg);
             } else {
                 self.kernels.dispatchFlashPrefillGqaGatePaged(&self.ctx, q_addr, kvl.k_data.gpu_addr, kvl.v_data.gpu_addr, k_sc_addr, v_sc_addr, qkvg_addr, attn_addr, self.scratch.page_table.gpu_addr, fp_pg);
@@ -2878,7 +2905,9 @@ pub const Engine = struct {
                 .gate_row_stride = LOCAL_QKVG_DIM,
                 .gate_col_offset = gate_col_off,
             };
-            if (self.config.flash_prefill_v3) {
+            if (self.config.flash_prefill_v4 and kv_mode_u32 == 0 and (is_sliding_u32 == 0 or (kvl.capacity % 64) == 0)) {
+                self.kernels.dispatchFlashPrefillGqaGateV4(&self.ctx, q_addr, kvl.k_data.gpu_addr, kvl.v_data.gpu_addr, k_sc_addr, v_sc_addr, qkvg_addr, attn_addr, fp_params);
+            } else if (self.config.flash_prefill_v3) {
                 self.kernels.dispatchFlashPrefillGqaGateV3(&self.ctx, q_addr, kvl.k_data.gpu_addr, kvl.v_data.gpu_addr, k_sc_addr, v_sc_addr, qkvg_addr, attn_addr, fp_params);
             } else if (self.config.flash_prefill_v2) {
                 self.kernels.dispatchFlashPrefillGqaGateV2(&self.ctx, q_addr, kvl.k_data.gpu_addr, kvl.v_data.gpu_addr, k_sc_addr, v_sc_addr, qkvg_addr, attn_addr, fp_params);
@@ -2952,14 +2981,16 @@ pub const Engine = struct {
         if (B >= self.config.effectiveMoePrefillMinBatch()) {
             var gu_p = kernels_mod.MoePrefillParams{ .B = B_u32, .N = LOCAL_MOE_INTER, .K = MH_u32 };
             var dn_p = kernels_mod.MoePrefillParams{ .B = B_u32, .N = MH_u32, .K = LOCAL_MOE_INTER };
-            const use_flat_nax_sg8 = self.config.moe_prefill_flat_nax_sg8 and exp.format == .fp8_g32;
-            const use_flat_nax = !use_flat_nax_sg8 and self.config.moe_prefill_flat_nax and exp.format == .fp8_g32;
-            const use_flat_sw = !use_flat_nax_sg8 and !use_flat_nax and self.config.moe_prefill_flat_sw and exp.format == .fp8_g32;
+            const use_seg128 = self.config.moe_prefill_seg128 and self.config.moe_compact_indirect and (exp.format == .fp8_g32 or (exp.format == .bf16 and exp.fused_gate_up));
+            const use_flat_nax_sg8 = !use_seg128 and self.config.moe_prefill_flat_nax_sg8 and exp.format == .fp8_g32;
+            const use_flat_nax = !use_seg128 and !use_flat_nax_sg8 and self.config.moe_prefill_flat_nax and exp.format == .fp8_g32;
+            const use_flat_sw = !use_seg128 and !use_flat_nax_sg8 and !use_flat_nax and self.config.moe_prefill_flat_sw and exp.format == .fp8_g32;
             const bm64_min: usize = if (exp.format == .fp8_g32 and (self.config.moe_prefill_nax or use_flat_nax or use_flat_nax_sg8 or use_flat_sw)) 1024 else 1536;
-            const use_bm64 = self.config.prefill_v3 and B >= bm64_min and (exp.format == .nvfp4 or exp.format == .fp8_g32);
-            const use_flat = self.config.moe_compact_indirect and (use_flat_nax or use_flat_nax_sg8 or (use_flat_sw and use_bm64));
-            const flat_tile_m: u32 = if (use_bm64) 64 else 32;
-            const tile_n: u32 = if (exp.format == .fp8) 4 else 64;
+            const use_bm64 = !use_seg128 and self.config.prefill_v3 and B >= bm64_min and (exp.format == .nvfp4 or exp.format == .fp8_g32);
+            const use_flat = self.config.moe_compact_indirect and (use_seg128 or use_flat_nax or use_flat_nax_sg8 or (use_flat_sw and use_bm64));
+            const flat_tile_m: u32 = if (use_seg128) 128 else if (use_bm64) 64 else 32;
+            const tile_n_gu: u32 = if (exp.format == .fp8) 4 else if (use_seg128) 32 else 64;
+            const tile_n_dn: u32 = if (exp.format == .fp8) 4 else 64;
             if (use_flat) {
                 self.kernels.dispatchMoeBuildBucketsFlat(
                     &self.ctx,
@@ -2969,8 +3000,8 @@ pub const Engine = struct {
                     self.scratch.moe_indirect_args.gpu_addr,
                     B_u32 * @as(u32, constants.TOP_K),
                     @intCast(constants.NUM_EXPERTS),
-                    (gu_p.N + tile_n - 1) / tile_n,
-                    (dn_p.N + tile_n - 1) / tile_n,
+                    (gu_p.N + tile_n_gu - 1) / tile_n_gu,
+                    (dn_p.N + tile_n_dn - 1) / tile_n_dn,
                     flat_tile_m,
                 );
                 gu_p.group_size |= kernels_mod.MOE_FLAT_TILES_FLAG;
@@ -2984,8 +3015,8 @@ pub const Engine = struct {
                     self.scratch.moe_indirect_args.gpu_addr,
                     B_u32 * @as(u32, constants.TOP_K),
                     @intCast(constants.NUM_EXPERTS),
-                    (gu_p.N + tile_n - 1) / tile_n,
-                    (dn_p.N + tile_n - 1) / tile_n,
+                    (gu_p.N + tile_n_gu - 1) / tile_n_gu,
+                    (dn_p.N + tile_n_dn - 1) / tile_n_dn,
                 );
             } else {
                 self.kernels.dispatchMoeBuildBuckets(
@@ -3001,7 +3032,11 @@ pub const Engine = struct {
 
             switch (exp.format) {
                 .fp8_g32 => {
-                    if (use_flat_nax_sg8 and use_bm64) {
+                    if (use_seg128) {
+                        self.kernels.dispatchMoePrefillGateUpSwigluFp8G32Seg128(&self.ctx, x_addr, self.scratch.expert_offsets.gpu_addr, self.scratch.sorted_routes.gpu_addr, exp.gate_up_data.gpu_addr, exp.gate_up_scale.gpu_addr, mid_addr, ind_gu_opt.?, gu_p);
+                        self.ctx.barrier();
+                        self.kernels.dispatchMoePrefillDownFp8G32Seg128(&self.ctx, mid_addr, self.scratch.expert_offsets.gpu_addr, self.scratch.sorted_routes.gpu_addr, exp.down_data.gpu_addr, exp.down_scale.gpu_addr, moe_dst_addr, ind_dn_opt.?, dn_p);
+                    } else if (use_flat_nax_sg8 and use_bm64) {
                         self.kernels.dispatchMoePrefillGateUpSwigluFp8G32NaxSg8Fused(&self.ctx, x_addr, self.scratch.expert_offsets.gpu_addr, self.scratch.sorted_routes.gpu_addr, exp.gate_up_data.gpu_addr, exp.gate_up_scale.gpu_addr, mid_addr, ind_gu_opt, gu_p);
                         self.ctx.barrier();
                         self.kernels.dispatchMoePrefillDownFp8G32Nax(&self.ctx, mid_addr, self.scratch.expert_offsets.gpu_addr, self.scratch.sorted_routes.gpu_addr, exp.down_data.gpu_addr, exp.down_scale.gpu_addr, moe_dst_addr, true, ind_dn_opt, dn_p);
@@ -3041,18 +3076,24 @@ pub const Engine = struct {
                     }
                 },
                 .bf16 => {
-                    if (exp.fused_gate_up) {
-                        self.kernels.dispatchMoePrefillGateUpSwigluBf16Fused(&self.ctx, x_addr, self.scratch.expert_offsets.gpu_addr, self.scratch.sorted_routes.gpu_addr, exp.gate_up_data.gpu_addr, mid_addr, ind_gu_opt, gu_p);
-                    } else if (ind_gu_opt) |ind_gu| {
-                        self.kernels.dispatchMoePrefillGateUpSwigluBf16Indirect(&self.ctx, x_addr, self.scratch.expert_offsets.gpu_addr, self.scratch.sorted_routes.gpu_addr, exp.gate_data.gpu_addr, exp.up_data.gpu_addr, mid_addr, ind_gu, gu_p);
+                    if (use_seg128) {
+                        self.kernels.dispatchMoePrefillGateUpSwigluBf16Seg128(&self.ctx, x_addr, self.scratch.expert_offsets.gpu_addr, self.scratch.sorted_routes.gpu_addr, exp.gate_up_data.gpu_addr, mid_addr, ind_gu_opt.?, gu_p);
+                        self.ctx.barrier();
+                        self.kernels.dispatchMoePrefillDownBf16Seg128(&self.ctx, mid_addr, self.scratch.expert_offsets.gpu_addr, self.scratch.sorted_routes.gpu_addr, exp.down_data.gpu_addr, moe_dst_addr, ind_dn_opt.?, dn_p);
                     } else {
-                        self.kernels.dispatchMoePrefillGateUpSwigluBf16(&self.ctx, x_addr, self.scratch.expert_offsets.gpu_addr, self.scratch.sorted_routes.gpu_addr, exp.gate_data.gpu_addr, exp.up_data.gpu_addr, mid_addr, gu_p);
-                    }
-                    self.ctx.barrier();
-                    if (ind_dn_opt) |ind_dn| {
-                        self.kernels.dispatchMoePrefillDownBf16Indirect(&self.ctx, mid_addr, self.scratch.expert_offsets.gpu_addr, self.scratch.sorted_routes.gpu_addr, exp.down_data.gpu_addr, moe_dst_addr, ind_dn, dn_p);
-                    } else {
-                        self.kernels.dispatchMoePrefillDownBf16(&self.ctx, mid_addr, self.scratch.expert_offsets.gpu_addr, self.scratch.sorted_routes.gpu_addr, exp.down_data.gpu_addr, moe_dst_addr, dn_p);
+                        if (exp.fused_gate_up) {
+                            self.kernels.dispatchMoePrefillGateUpSwigluBf16Fused(&self.ctx, x_addr, self.scratch.expert_offsets.gpu_addr, self.scratch.sorted_routes.gpu_addr, exp.gate_up_data.gpu_addr, mid_addr, ind_gu_opt, gu_p);
+                        } else if (ind_gu_opt) |ind_gu| {
+                            self.kernels.dispatchMoePrefillGateUpSwigluBf16Indirect(&self.ctx, x_addr, self.scratch.expert_offsets.gpu_addr, self.scratch.sorted_routes.gpu_addr, exp.gate_data.gpu_addr, exp.up_data.gpu_addr, mid_addr, ind_gu, gu_p);
+                        } else {
+                            self.kernels.dispatchMoePrefillGateUpSwigluBf16(&self.ctx, x_addr, self.scratch.expert_offsets.gpu_addr, self.scratch.sorted_routes.gpu_addr, exp.gate_data.gpu_addr, exp.up_data.gpu_addr, mid_addr, gu_p);
+                        }
+                        self.ctx.barrier();
+                        if (ind_dn_opt) |ind_dn| {
+                            self.kernels.dispatchMoePrefillDownBf16Indirect(&self.ctx, mid_addr, self.scratch.expert_offsets.gpu_addr, self.scratch.sorted_routes.gpu_addr, exp.down_data.gpu_addr, moe_dst_addr, ind_dn, dn_p);
+                        } else {
+                            self.kernels.dispatchMoePrefillDownBf16(&self.ctx, mid_addr, self.scratch.expert_offsets.gpu_addr, self.scratch.sorted_routes.gpu_addr, exp.down_data.gpu_addr, moe_dst_addr, dn_p);
+                        }
                     }
                 },
                 .fp8 => {
@@ -3278,11 +3319,21 @@ pub const Engine = struct {
         // Split pre/post expert projections across TP ranks on single-token decode when enabled (Lever L2)
         const split_exp = self.config.split_expert_projs_decode and (self.config.world_size == 2) and (B == 1);
 
-        // Zero-copy RDMA send buffer eligibility check
+        // Zero-copy RDMA send buffer eligibility check + Dual-Size Ping-Pong Streamed RDMA (124 barriers -> 1!)
         const o_bytes = B * constants.HIDDEN_SIZE * 2;
         const moe_down_bytes = B * constants.TOP_K * constants.MOE_HIDDEN_SIZE * 2;
+        const use_prefill_v4 = self.config.prefill_v4 and self.rdma != null and B >= self.config.prefill_v4_min and !batched_decode and tree_opt == null and self.layer_arg_bank == null and self.tap_layer_mask == 0 and self.weights.layers[0].o_proj.format != .fp8;
+        const use_rdma_stream = self.config.rdma_stream_pp and
+            !use_prefill_v4 and
+            !split_exp and
+            (self.rdma != null) and
+            (self.zc_send != null) and
+            (self.zc_send_1 != null) and
+            !(self.config.prefill_v3 and B >= 512 and (B % 2 == 0) and !batched_decode and self.layer_arg_bank == null and self.weights.layers[0].o_proj.format != .fp8) and
+            (o_bytes <= self.rdma.?.streamMaxBytes()) and
+            (moe_down_bytes <= self.rdma.?.streamMaxBytes());
         const use_zc_o = (self.zc_send != null) and (o_bytes <= self.zc_send.?.size());
-        const use_zc_moe = (self.zc_send != null) and (moe_down_bytes <= self.zc_send.?.size());
+        const use_zc_moe = if (use_rdma_stream) true else ((self.zc_send != null) and (moe_down_bytes <= self.zc_send.?.size()));
 
         // Prepare initial stream `h_cur` (FP32) + layer 0 `norm_buf` (BF16)
         if (embeds_bf16_ready) {
@@ -3331,15 +3382,19 @@ pub const Engine = struct {
 
         // Sync static arg-table bank dynamic destinations (o_proj & moe_down zc_send vs scratch) once per step
         const step_o_dst = if (use_zc_o) self.zc_send.?.gpuAddr() else self.scratch.branch_buf.gpu_addr;
-        const step_moe_dst = if (use_zc_moe) self.zc_send.?.gpuAddr() else self.scratch.moe_down.gpu_addr;
+        const step_moe_dst = if (use_rdma_stream) self.zc_send_1.?.gpuAddr() else if (use_zc_moe) self.zc_send.?.gpuAddr() else self.scratch.moe_down.gpu_addr;
         if (self.layer_arg_bank) |*bank| {
             bank.syncDynamicDsts(&self.weights, step_o_dst, step_moe_dst);
+        }
+
+        // Arm Dual-Size Zero-Barrier Ping-Pong Streamed RDMA once before the 62-layer loop (124 barriers -> 1!)
+        if (use_rdma_stream) {
+            try self.rdma.?.streamBeginDual(o_bytes, moe_down_bytes);
         }
 
         // --------------------------------------------------------------------
         // Main 62-Layer Transformer Loop
         // --------------------------------------------------------------------
-        const use_prefill_v4 = self.config.prefill_v4 and self.rdma != null and B >= self.config.prefill_v4_min and !batched_decode and tree_opt == null and self.layer_arg_bank == null and self.tap_layer_mask == 0 and self.weights.layers[0].o_proj.format != .fp8;
         if (use_prefill_v4) {
             // Phase 9 Lever P9-L1 + Wave 3C (supports BOTH odd & even B via asymmetric B0=B/2, B1=B-B0!):
             // Splits every layer into disjoint halves mb0=[0..B0) & mb1=[B0..B) and overlaps:
@@ -3667,7 +3722,20 @@ pub const Engine = struct {
                         .max_pages_per_seq = self.kv.max_pages_per_seq,
                         .slot_id = slot_id,
                     };
-                    if (self.config.flash_prefill_v3) {
+                    if (self.config.flash_prefill_v4 and kv_mode_u32 == 0 and (is_sliding_u32 == 0 or (kvl.capacity % 64) == 0)) {
+                        self.kernels.dispatchFlashPrefillGqaGatePagedV4(
+                            &self.ctx,
+                            self.scratch.q_buf.gpu_addr,
+                            kvl.k_data.gpu_addr,
+                            kvl.v_data.gpu_addr,
+                            k_sc_addr,
+                            v_sc_addr,
+                            self.scratch.qkvg_buf.gpu_addr,
+                            self.scratch.attn_out.gpu_addr,
+                            self.scratch.page_table.gpu_addr,
+                            fp_pg_params,
+                        );
+                    } else if (self.config.flash_prefill_v3) {
                         self.kernels.dispatchFlashPrefillGqaGatePagedV3(
                             &self.ctx,
                             self.scratch.q_buf.gpu_addr,
@@ -3870,7 +3938,19 @@ pub const Engine = struct {
                     };
                     if (lt) |t| {
                         t.at_flash_dec.setAddr(7, self.ctx.pushConstants(kernels_mod.FlashPrefillParams, &fp_params));
-                        if (self.config.flash_prefill_v3) {
+                        if (self.config.flash_prefill_v4 and kv_mode_u32 == 0 and (is_sliding_u32 == 0 or (kvl.capacity % 64) == 0)) {
+                            self.kernels.dispatchFlashPrefillGqaGateV4(
+                                &self.ctx,
+                                self.scratch.q_buf.gpu_addr,
+                                kvl.k_data.gpu_addr,
+                                kvl.v_data.gpu_addr,
+                                k_sc_addr,
+                                v_sc_addr,
+                                self.scratch.qkvg_buf.gpu_addr,
+                                self.scratch.attn_out.gpu_addr,
+                                fp_params,
+                            );
+                        } else if (self.config.flash_prefill_v3) {
                             self.kernels.dispatchFlashPrefillGqaGateV3(
                                 &self.ctx,
                                 self.scratch.q_buf.gpu_addr,
@@ -3892,7 +3972,19 @@ pub const Engine = struct {
                             self.ctx.dispatchTg((B_u32 + 31) / 32, LOCAL_Q_HEADS, 1, self.kernels.nax_simd_width * 4, 1, 1);
                         }
                     } else {
-                        if (self.config.flash_prefill_v3) {
+                        if (self.config.flash_prefill_v4 and kv_mode_u32 == 0 and (is_sliding_u32 == 0 or (kvl.capacity % 64) == 0)) {
+                            self.kernels.dispatchFlashPrefillGqaGateV4(
+                                &self.ctx,
+                                self.scratch.q_buf.gpu_addr,
+                                kvl.k_data.gpu_addr,
+                                kvl.v_data.gpu_addr,
+                                k_sc_addr,
+                                v_sc_addr,
+                                self.scratch.qkvg_buf.gpu_addr,
+                                self.scratch.attn_out.gpu_addr,
+                                fp_params,
+                            );
+                        } else if (self.config.flash_prefill_v3) {
                             self.kernels.dispatchFlashPrefillGqaGateV3(
                                 &self.ctx,
                                 self.scratch.q_buf.gpu_addr,
@@ -4219,7 +4311,12 @@ pub const Engine = struct {
                 else
                     self.scratch.branch_buf.asConstSlice(u16).ptr;
                 const o_out_ptr: [*]u16 = self.scratch.branch_buf.asSlice(u16).ptr;
-                try r.allReduceSumBf16(o_in_ptr, o_out_ptr, B * constants.HIDDEN_SIZE);
+                if (use_rdma_stream) {
+                    try r.streamAllReduceSumBf16(0, o_in_ptr, o_out_ptr, B * constants.HIDDEN_SIZE);
+                    if (l + 1 < num_layers) try r.streamRepostRecv(0);
+                } else {
+                    try r.allReduceSumBf16(o_in_ptr, o_out_ptr, B * constants.HIDDEN_SIZE);
+                }
             }
             if (prof_on) {
                 const now = nowNs();
@@ -4395,12 +4492,19 @@ pub const Engine = struct {
             }
 
             if (self.rdma) |*r| {
-                const m_in_ptr: [*]const u16 = if (use_zc_moe)
+                const m_in_ptr: [*]const u16 = if (use_rdma_stream)
+                    @ptrCast(@alignCast(self.zc_send_1.?.contents()))
+                else if (use_zc_moe)
                     @ptrCast(@alignCast(self.zc_send.?.contents()))
                 else
                     self.scratch.moe_down.asConstSlice(u16).ptr;
                 const m_out_ptr: [*]u16 = self.scratch.moe_down.asSlice(u16).ptr;
-                try r.allReduceSumBf16(m_in_ptr, m_out_ptr, B * constants.TOP_K * constants.MOE_HIDDEN_SIZE);
+                if (use_rdma_stream) {
+                    try r.streamAllReduceSumBf16(1, m_in_ptr, m_out_ptr, B * constants.TOP_K * constants.MOE_HIDDEN_SIZE);
+                    if (l + 1 < num_layers) try r.streamRepostRecv(1);
+                } else {
+                    try r.allReduceSumBf16(m_in_ptr, m_out_ptr, B * constants.TOP_K * constants.MOE_HIDDEN_SIZE);
+                }
             }
             if (prof_on) {
                 const now = nowNs();
@@ -4895,6 +4999,23 @@ pub const Engine = struct {
                         );
                     }
                 },
+                .warm_gpu => {
+                    // Move 37 R2: Non-blocking Rank-1 Zero-Gap GPU Keepalive + Layer-0 SLC Pre-Warm
+                    const n_warm: usize = @min(@as(usize, hdr.seq_len), @min(self.weights.num_loaded_layers, 16));
+                    if (n_warm > 0) {
+                        self.kernels.rotateArgTable();
+                        try self.ctx.cmdBegin();
+                        try self.ctx.encBegin();
+                        var li: usize = n_warm;
+                        while (li > 0) {
+                            li -= 1;
+                            self.dispatchLinear(&self.weights.layers[li].qkvg_proj, self.scratch.norm_buf.gpu_addr, self.scratch.qkvg_buf.gpu_addr, 1);
+                        }
+                        self.ctx.encEnd();
+                        try self.ctx.submitAndWaitFast();
+                        self.kernels.rotateArgTable();
+                    }
+                },
             }
         }
     }
@@ -5272,6 +5393,16 @@ pub const Engine = struct {
         }
         const rdma_ptr: ?*rdma_mod.Rdma = if (self.rdma) |*r| r else null;
         try sp.ingestContextBatched(&self.ctx, &self.kernels, rdma_ptr, src_tap_rows, row_slots, row_pos);
+    }
+
+    /// Move 37 R2: Non-blocking Rank-1 GPU Keepalive + Layer-0 SLC Pre-Warm (prevents AGX DVFS downclock on SSH Rank 1!).
+    pub fn clusterWarmRank1Gpu(self: *Engine, n_layers: u32) !void {
+        if (self.config.rank != 0 or self.rdma == null or n_layers == 0) return;
+        var hdr = CtrlHeader{
+            .op = @intFromEnum(CtrlOp.warm_gpu),
+            .seq_len = n_layers,
+        };
+        try self.rdma.?.ctrlBroadcast(&hdr, @sizeOf(CtrlHeader));
     }
 
     /// P7-L7: Restores pinned `PrepareSlotResult` draft pages into `slot_id`'s SWA ring and ALWAYS unpins them.
@@ -6864,6 +6995,11 @@ pub const EngineBatchScheduler = struct {
         slot.rng = SplitMix64.init(slot.sampling.seed);
         errdefer slot.deinitResources(&eng.ctx, self.allocator);
 
+        // Move 37 R2: Wake Rank-1 AGX GPU clocks + pre-warm Layer-0 SLC while Rank 0 encodes media / prepares slot!
+        if (self.active_count == 0 or req.attachments.len > 0) {
+            eng.clusterWarmRank1Gpu(if (req.attachments.len > 0) 12 else 6) catch {};
+        }
+
         // Encode multimodal attachments & validate prompt BEFORE selecting or mutating any KV slot
         // so that (1) `selectBestFreeSlot` sees the real expanded tokens + SHA-256 `media_digests`
         // for zero-copy multimodal slot reuse, and (2) invalid prompts / media never clobber warm slots.
@@ -7285,8 +7421,10 @@ pub const EngineBatchScheduler = struct {
         const t_d0 = nowNs();
         if (k_want > 0) {
             if (sp.mode == .pld or sp.enable_pld) {
-                const min_ng: usize = if (sp.mode == .pld) 3 else 4;
-                const pld_k = sp.pld.propose(slot.next_tok, prop.tokens[0..k_want], min_ng);
+                const pld_k = if (sp.mode == .pld)
+                    sp.pld.propose(slot.next_tok, prop.tokens[0..k_want], 3)
+                else
+                    sp.pld.proposeStrict68(slot.next_tok, prop.tokens[0..k_want], slot.prompt_tokens.len, slot.sampling.temperature <= 0.0);
                 if (pld_k > 0) {
                     prop.count = pld_k;
                     prop.from_pld = true;
